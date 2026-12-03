@@ -232,11 +232,20 @@ impl Config {
     }
 }
 
-/// Detect the local LAN IP: only a fallback when the OTA request has no Host header
+/// Detect the local LAN IP: only a fallback when the OTA request has no Host header.
+/// `connect` on a UDP socket only picks the route, nothing is sent.
 pub fn local_ip() -> String {
-    local_ip_address::local_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string())
+    let fallback = || "127.0.0.1".to_string();
+    let socket = match std::net::UdpSocket::bind("0.0.0.0:0") {
+        Ok(socket) => socket,
+        Err(_) => return fallback(),
+    };
+    socket
+        .connect("223.5.5.5:80")
+        .ok()
+        .and_then(|_| socket.local_addr().ok())
+        .map(|addr| addr.ip().to_string())
+        .unwrap_or_else(fallback)
 }
 
 /// Current config + file path; the web page hot-swaps it, new connections pick it up

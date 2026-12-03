@@ -3,7 +3,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
-use eventsource_stream::Eventsource;
 use futures_util::{future::join_all, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -134,6 +133,47 @@ impl Completion {
     }
 }
 
+/// Pull one SSE event out of the buffer: `data:` lines joined, comments/other fields ignored.
+// shortcut: an event whose block never ends (no blank line) is dropped; `Completion::validate` then fails loudly instead of answering partially
+fn take_sse_event(buf: &mut Vec<u8>) -> Option<String> {
+    let mut split: Option<(usize, usize)> = None;
+    for sep in [b"\r\n\r\n".as_slice(), b"\n\n".as_slice()] {
+        if let Some(i) = buf.windows(sep.len()).position(|w| w == sep) {
+            if split.is_none_or(|(start, _)| i < start) {
+                split = Some((i, sep.len()));
+            }
+        }
+    }
+    let (end, sep_len) = split?;
+    let event: Vec<u8> = buf.drain(..end + sep_len).collect();
+    Some(
+        String::from_utf8_lossy(&event[..end])
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|d| d.strip_prefix(' ').unwrap_or(d))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+/// Next non-empty SSE `data` payload; `None` at end of stream.
+async fn next_sse_data<S>(stream: &mut S, pending: &mut Vec<u8>) -> Result<Option<String>>
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes>> + Unpin,
+{
+    loop {
+        while let Some(data) = take_sse_event(pending) {
+            if !data.trim().is_empty() {
+                return Ok(Some(data));
+            }
+        }
+        match stream.next().await {
+            Some(chunk) => pending.extend_from_slice(&chunk?),
+            None => return Ok(None),
+        }
+    }
+}
+
 async fn completion(
     client: &reqwest::Client,
     cfg: &LlmCfg,
@@ -169,22 +209,22 @@ async fn completion(
         ensure!(bytes <= 1024 * 1024, "LLM stream body too large");
         Ok(chunk)
     });
-    let mut events = Box::pin(stream.eventsource());
+    let mut stream = stream;
+    let mut pending: Vec<u8> = Vec::new();
     let mut result = Completion::default();
     let mut stream_buf = String::new();
     let mut is_first_sentence = true;
-    while let Some(event) = events.next().await {
-        let event = event.context("invalid LLM SSE event")?;
-        if event.data.trim() == "[DONE]" {
+    while let Some(data) = next_sse_data(&mut stream, &mut pending).await? {
+        if data.trim() == "[DONE]" {
             // Drain the trailing chunked EOF briefly so hyper returns the TLS connection to the pool.
             let _ = tokio::time::timeout(Duration::from_millis(20), async {
-                while events.next().await.is_some() {}
+                while stream.next().await.is_some() {}
             })
             .await;
             break;
         }
         let prev_len = result.text.len();
-        result.push(serde_json::from_str(&event.data).context("invalid LLM stream JSON")?)?;
+        result.push(serde_json::from_str(&data).context("invalid LLM stream JSON")?)?;
         if let Some(tx) = stream_tx {
             if result.calls.is_empty() && result.text.len() > prev_len {
                 stream_buf.push_str(&result.text[prev_len..]);
@@ -306,6 +346,61 @@ pub async fn chat_stream_sentences(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn completion_streams_sse_from_one_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(body.as_bytes()).await.unwrap();
+        });
+        let cfg = LlmCfg {
+            base_url: format!("http://{addr}"),
+            api_key: "k".into(),
+            model: "m".into(),
+            prompt: String::new(),
+        };
+        let mut ids = HashSet::new();
+        let done = completion(
+            shared_http_client(),
+            &cfg,
+            &[],
+            &[],
+            false,
+            &mut ids,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.text, "你好");
+    }
+
+    #[test]
+    fn sse_events_fragment_across_chunks() {
+        let mut buf: Vec<u8> = Vec::new();
+        assert_eq!(take_sse_event(&mut buf), None);
+        buf.extend_from_slice(b": ping\n\ndata: {\"a\"");
+        assert_eq!(take_sse_event(&mut buf).as_deref(), Some(""));
+        assert_eq!(take_sse_event(&mut buf), None);
+        buf.extend_from_slice(b":1}\r\n\r\ndata: x\ndata: y\n\n");
+        assert_eq!(take_sse_event(&mut buf).as_deref(), Some("{\"a\":1}"));
+        assert_eq!(take_sse_event(&mut buf).as_deref(), Some("x\ny"));
+        assert_eq!(take_sse_event(&mut buf), None);
+    }
 
     #[test]
     fn fragmented_parallel_calls_and_unicode() {

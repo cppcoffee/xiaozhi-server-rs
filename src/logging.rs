@@ -6,7 +6,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -61,7 +60,7 @@ impl<W: Write> Write for AsciiWriter<W> {
 }
 
 /// Init logging: level from RUST_LOG or config, files under log.dir (default ./logs)
-pub fn init(cfg: &LogCfg) -> Option<WorkerGuard> {
+pub fn init(cfg: &LogCfg) -> Option<LogGuard> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.level));
     let stdout = tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -70,8 +69,8 @@ pub fn init(cfg: &LogCfg) -> Option<WorkerGuard> {
     let mut guard = None;
     let files = match RotatingFile::new(&cfg.dir, cfg.keep, max_bytes) {
         Ok(w) => {
-            let (non_blocking, worker_guard) = tracing_appender::non_blocking(w);
-            guard = Some(worker_guard);
+            let (non_blocking, log_guard) = NonBlocking::spawn(w);
+            guard = Some(log_guard);
             Some(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
@@ -101,6 +100,78 @@ pub struct RotatingFile {
     max_bytes: u64,
     keep: usize,
     state: Mutex<FileState>,
+}
+
+/// Non-blocking file log: formatted events go through a bounded queue to one writer thread
+#[derive(Clone)]
+pub struct NonBlocking {
+    tx: std::sync::mpsc::SyncSender<Msg>,
+}
+
+enum Msg {
+    Line(Vec<u8>),
+    Shutdown,
+}
+
+impl NonBlocking {
+    fn spawn(mut file: RotatingFile) -> (Self, LogGuard) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(1024);
+        let handle = std::thread::spawn(move || {
+            for msg in rx {
+                match msg {
+                    Msg::Line(bytes) => {
+                        let _ = file.write_bytes(&bytes);
+                    }
+                    Msg::Shutdown => break,
+                }
+            }
+            let _ = file.flush();
+        });
+        (
+            Self { tx: tx.clone() },
+            LogGuard {
+                tx: Some(tx),
+                handle: Some(handle),
+            },
+        )
+    }
+}
+
+impl Write for NonBlocking {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // shortcut: a full queue drops the line instead of stalling the async runtime
+        let _ = self.tx.try_send(Msg::Line(buf.to_vec()));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for NonBlocking {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Flushes the writer thread on exit: drop order in `main` keeps it alive for the whole run
+pub struct LogGuard {
+    tx: Option<std::sync::mpsc::SyncSender<Msg>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LogGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Msg::Shutdown);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -220,6 +291,21 @@ mod tests {
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains(r"Transcript: hi \u4f60\u597d"));
         assert!(text.contains(r"\u5ba4\ud83e\udd8c"));
+    }
+
+    #[test]
+    fn non_blocking_writes_flush_on_guard_drop() {
+        let dir = std::env::temp_dir().join(format!("xiaozhi-log-nb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = RotatingFile::new(dir.to_str().unwrap(), 1, 1 << 20).unwrap();
+        let (mut writer, guard) = NonBlocking::spawn(file);
+        for _ in 0..100 {
+            writer.write_all(b"line\n").unwrap();
+        }
+        drop(guard);
+        let text = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+        assert_eq!(text.matches("line\n").count(), 100, "{text:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,0 +1,4 @@
+# audiopus_sys vendors Opus with `cmake_minimum_required(VERSION 3.1)`, which
+# CMake >= 4 rejects. Harmless for newer CMake versions too.
+[env]
+CMAKE_POLICY_VERSION_MINIMUM = "3.5"
