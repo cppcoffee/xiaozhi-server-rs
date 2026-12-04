@@ -1,5 +1,7 @@
 # xiaozhi-server-rs
 
+简体中文 | [English](README.en.md)
+
 小智 ESP32 的 Rust 服务端。ASR / LLM / TTS 全部走云端接口（豆包 + 火山方舟），本地不跑模型，一台机器就能起。
 
 ## 1. 开始前装好这些
