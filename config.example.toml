@@ -35,3 +35,12 @@ resource_id = "volc.seedasr.sauc.duration"
 [tts]
 resource_id = "seed-tts-2.0"
 voice = "zh_female_xiaohe_uranus_bigtts"
+
+[music]
+# Local library for the HTTP music endpoints; scanned recursively.
+dir = "./music"            # relative to the server's working directory
+
+# Optional internet radio. Names are used by the AI to find stations.
+# Requires FFmpeg on the server's PATH. Use direct HTTP(S) audio stream URLs.
+# [music.stations]
+# "新闻广播" = "https://example.com/live.m3u8"

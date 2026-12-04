@@ -6,6 +6,10 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("Failed to parse TOML config: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error(
+        "Invalid radio station {0:?}: use a name of 1–128 bytes and an absolute HTTP(S) stream URL"
+    )]
+    InvalidRadioStation(String),
 }
 
 #[derive(Debug, thiserror::Error)]

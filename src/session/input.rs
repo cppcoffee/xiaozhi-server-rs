@@ -294,7 +294,12 @@ mod tests {
         let (ws_tx, ws_rx) = mpsc::channel(16);
         let (audio_tx, _audio_rx) = mpsc::channel(4);
         let closed = CancellationToken::new();
-        let mcp = crate::mcp::DeviceMcp::new("sid".into(), ws_tx.clone(), closed.clone());
+        let mcp = crate::mcp::DeviceMcp::new(
+            "sid".into(),
+            ws_tx.clone(),
+            closed.clone(),
+            cfg.music.clone(),
+        );
         (
             Shared {
                 cfg,

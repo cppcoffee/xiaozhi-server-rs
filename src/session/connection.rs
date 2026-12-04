@@ -62,7 +62,12 @@ pub async fn handle_connection(sock: WebSocket, cfg: Arc<Config>, device_id: Str
         });
     }
 
-    let mcp = DeviceMcp::new(session_id.clone(), ws_tx.clone(), closed.clone());
+    let mcp = DeviceMcp::new(
+        session_id.clone(),
+        ws_tx.clone(),
+        closed.clone(),
+        cfg.music.clone(),
+    );
     let negotiated_sample_rate = Arc::new(AtomicU32::new(24_000));
     let shared = Arc::new(Shared {
         mcp,

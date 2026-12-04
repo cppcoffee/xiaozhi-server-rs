@@ -51,7 +51,39 @@ level = "info"             # trace / debug / info / warn / error
 dir   = "logs"
 ```
 
-## 4. 出问题先看这里
+## 4. 音乐接口（默认 HTTP 8000）
+
+设备不需要额外的语音会话就能点播本地音乐。服务端扫描 `[music].dir`，把 MP3/WAV/FLAC（源采样率 8–192 kHz）解码成单声道 Opus 流。
+
+```toml
+[music]
+dir = "./music" # 相对服务端启动目录，递归扫描；目录不存在时返回空列表
+```
+
+```bash
+curl -s http://127.0.0.1:8000/xiaozhi/music/list
+curl -G --data-urlencode 'id=中秋月.mp3' -o song.bin \
+  http://127.0.0.1:8000/xiaozhi/music/play
+```
+
+列表的 `songs[].id` 是相对曲库的路径，播放时传入该值。音频固定为 **16 kHz、单声道、60 ms/帧**，响应头 `X-Audio-Sample-Rate`、`X-Audio-Channels`、`X-Audio-Frame-Duration-Ms` 也会注明。主体为连续的 `[u16 大端长度][Opus 包]`，与 HTTP chunk 不一一对应，也不是 Ogg。客户端按 I²S 播放速度读取，不需要缓存整首歌；服务端不会在帧之间等待。最多同时转码四首，其他播放请求返回 `503`。音乐接口没有单独鉴权，仅在可信局域网使用。
+
+不传参数的 `/xiaozhi/music/list` 仍返回完整曲库。固件顺序播放用 `?index=0` 开始（从 0 计数）：`songs` 最多包含一首可传给设备的歌曲，`next_index` 是下次请求的位置，到末尾会回到 `0`。没有可选歌曲时返回空数组和 `next_index: null`。请先更新服务端，再更新固件。
+
+支持指定歌曲 ID 的固件会让 AI 同时看到服务端工具 `music_search`：`{"query":"中秋月"}` 按歌名查询（精确匹配优先），`{"random":true}` 从曲库选一首，`{}` 最多列出 8 首。查歌不会播放。需要播放时，AI 把返回的 `id` 传给 `self_audio_speaker_play_music`；无参数仍顺序播放一首。音乐只在用户请求且当前语音回复结束后播放；同一回合改选时，只播放最后一次成功安排的曲目，不会自动连播。检索与 HTTP 播放使用同一 `[music].dir`，不新增公开接口或配置项。
+
+### 网络电台（可选）
+
+在服务端安装 FFmpeg（`ffmpeg` 需在 `PATH` 中），然后在服务器当前使用的 TOML 中加入电台名称和**直连流地址**，例如：
+
+```toml
+[music.stations]
+"新闻广播" = "https://example.com/live.m3u8" # 示例地址，换成实际电台流
+```
+
+更新固件后，可说「播放新闻广播」「随机放个电台」或「有哪些电台」。AI 用 `music_search` 的 `source="radio"` 查找配置中的电台，再用原播放工具提交 `radio://电台名`，例如 `radio://新闻广播`。曲库列表和无参数顺序播放仍只包含本地歌曲。服务端不会返回电台的上游 URL，也不接受 AI 提交任意地址。电台持续播放到用户唤醒打断、断网或上游结束；歌曲和电台共用四路转码上限。没有配置电台时不需要安装 FFmpeg，也不影响本地音乐。
+
+## 5. 出问题先看这里
 
 ```bash
 cargo test --locked     # 跑测试
@@ -70,7 +102,7 @@ curl -s -X POST http://127.0.0.1:8000/xiaozhi/ota/ \
 | 语音接口 `401` / `45000010` / `45000001` | `speech.api_key` 和对应 ASR/TTS 资源开通状态 |
 | 设备说话没反应 | 调低 `vad.rms_threshold`；确认设备 OTA 指向本机 |
 
-## 5. 代码在哪
+## 6. 代码在哪
 
 | 路径 | 干什么 |
 |---|---|
@@ -80,3 +112,4 @@ curl -s -X POST http://127.0.0.1:8000/xiaozhi/ota/ \
 | `src/mcp/` | 设备 MCP 客户端、工具发现、只读数据校验 |
 | `src/config.rs`、`src/webcfg.rs` | TOML 配置加载和本机配置页 |
 | `src/audio.rs`、`src/vad.rs`、`src/protocol.rs`、`src/ota.rs` | Opus 编解码、能量 VAD、小智协议、OTA |
+| `src/music.rs` | 本地曲库扫描、MP3/WAV/FLAC 解码与 Opus 分帧推流 |

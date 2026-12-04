@@ -40,3 +40,7 @@ resource_id = "volc.seedasr.sauc.duration" # switch to volc.seedasr.sauc.concurr
 [tts]
 resource_id = "seed-tts-2.0"
 voice = "zh_female_xiaohe_uranus_bigtts"
+
+[music]
+# Local library for the HTTP music endpoints; scanned recursively.
+dir = "./music"            # relative to the server's working directory

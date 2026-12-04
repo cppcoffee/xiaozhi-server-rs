@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::LlmCfg;
-use crate::mcp::{DeviceMcp, ToolTurn};
+use crate::mcp::{DeviceMcp, ToolTurn, MUSIC_PLAY_ALIAS};
 use crate::text::split_sentences_streaming;
 
 pub const MAX_TOOL_ROUNDS: usize = 4;
@@ -256,6 +256,36 @@ async fn completion(
     Ok(result)
 }
 
+// Music calls share a single pending selection on the device. Dispatch them in
+// LLM index order, not in the order in which asynchronous ID checks finish.
+async fn run_tool_calls<Fut>(calls: Vec<(&str, Fut)>) -> Vec<Result<Value>>
+where
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let mut results = Vec::new();
+    results.resize_with(calls.len(), || None);
+    let mut music = Vec::new();
+    let mut other = Vec::new();
+    for ((name, call), result) in calls.into_iter().zip(&mut results) {
+        let write_result = async move { *result = Some(call.await) };
+        if name == MUSIC_PLAY_ALIAS {
+            music.push(write_result);
+        } else {
+            other.push(write_result);
+        }
+    }
+    let ordered = async {
+        for call in music {
+            call.await;
+        }
+    };
+    tokio::join!(ordered, join_all(other));
+    results
+        .into_iter()
+        .map(|result| result.expect("tool call completed"))
+        .collect()
+}
+
 /// OpenAI-compatible streaming tool loop.
 /// Returns final speech text and the complete assistant/tool history together.
 #[allow(dead_code)]
@@ -322,14 +352,18 @@ pub async fn chat_stream_sentences(
             ensure!(round < MAX_TOOL_ROUNDS, "LLM tool round limit exceeded");
             messages.push(json!({"role":"assistant", "content":null,
                 "tool_calls":response.calls.values().map(ToolCall::message).collect::<Vec<_>>() }));
-            let calls: Vec<_> = response.calls.values().collect();
-            let outcomes = join_all(
-                calls
-                    .iter()
-                    .map(|call| device.call(&call.name, &call.arguments, &cancel)),
-            )
-            .await;
-            for (call, outcome) in calls.into_iter().zip(outcomes) {
+            let calls = response
+                .calls
+                .values()
+                .map(|call| {
+                    (
+                        call.name.as_str(),
+                        device.call(&call.name, &call.arguments, &cancel),
+                    )
+                })
+                .collect();
+            let outcomes = run_tool_calls(calls).await;
+            for (call, outcome) in response.calls.into_values().zip(outcomes) {
                 let content = turn.record_result(&call.name, outcome);
                 messages.push(json!({"role":"tool", "tool_call_id":call.id, "content":content}));
             }
@@ -387,6 +421,66 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(done.text, "你好");
+    }
+
+    #[tokio::test]
+    async fn music_keeps_request_order_without_blocking_other_tools() {
+        use std::cell::Cell;
+        use tokio::sync::Notify;
+
+        let first_started = &Notify::new();
+        let read_finished = &Notify::new();
+        let pending = &Cell::new(None);
+        let invoke = |id| async move {
+            match id {
+                "first" => {
+                    first_started.notify_one();
+                    read_finished.notified().await;
+                    assert!(pending.replace(Some("first")).is_none());
+                }
+                "read" => {
+                    first_started.notified().await;
+                    assert!(pending.get().is_none());
+                    read_finished.notify_one();
+                }
+                "second" => assert_eq!(pending.replace(Some("second")), Some("first")),
+                _ => unreachable!(),
+            }
+            Ok(json!(id))
+        };
+        let calls = vec![
+            (MUSIC_PLAY_ALIAS, invoke("first")),
+            ("get_current_time", invoke("read")),
+            (MUSIC_PLAY_ALIAS, invoke("second")),
+        ];
+        let outcomes = tokio::time::timeout(Duration::from_secs(2), run_tool_calls(calls))
+            .await
+            .unwrap();
+        assert_eq!(pending.get(), Some("second"));
+        assert_eq!(
+            outcomes.into_iter().collect::<Result<Vec<_>>>().unwrap(),
+            [json!("first"), json!("read"), json!("second")],
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_replacement_keeps_the_last_accepted_song() {
+        use std::cell::Cell;
+
+        let pending = &Cell::new(None);
+        let play = |id| async move {
+            ensure!(id != "missing", "bad ID");
+            pending.set(Some(id));
+            Ok(json!(id))
+        };
+        let results = run_tool_calls(vec![
+            (MUSIC_PLAY_ALIAS, play("old")),
+            (MUSIC_PLAY_ALIAS, play("missing")),
+        ])
+        .await;
+        assert_eq!(pending.get(), Some("old"));
+        assert_eq!(results[0].as_ref().unwrap(), &json!("old"));
+        assert!(results[1].is_err());
     }
 
     #[test]

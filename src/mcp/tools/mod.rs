@@ -5,6 +5,8 @@ use anyhow::{ensure, Result};
 use rmcp::model::JsonObject;
 use serde_json::{json, Map, Value};
 
+pub(super) mod music;
+mod polling;
 pub mod sensor;
 pub mod time;
 pub mod volume;
@@ -156,6 +158,8 @@ pub(super) fn validate_call_args(
         ensure!(args.is_empty(), "tool takes no arguments");
     } else if tool_name == volume::NAME {
         volume::validate_args(args)?;
+    } else if tool_name == polling::NAME {
+        polling::validate_args(args)?;
     }
     Ok(())
 }
@@ -169,6 +173,8 @@ pub(super) fn process_action_result(
     let data = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()));
     if tool_name == volume::NAME {
         volume::validate_result(&data, args)?;
+    } else if tool_name == polling::NAME {
+        polling::validate_result(&data, args)?;
     }
     Ok(data)
 }

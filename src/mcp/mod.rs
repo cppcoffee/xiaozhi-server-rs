@@ -21,14 +21,18 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::config::MusicCfg;
+
 use tools::{
-    build_tools, is_reading, process_action_result, record_reading_data, validate_call_args,
+    build_tools, is_reading, music, process_action_result, record_reading_data, validate_call_args,
     validate_reading, DirectReading, ToolSpec, READING_FAILED,
 };
 use transport::EnvelopeTransport;
 
 #[allow(unused_imports)]
 pub use tools::empty_schema;
+
+pub(crate) const MUSIC_PLAY_ALIAS: &str = "self_audio_speaker_play_music";
 
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -83,7 +87,12 @@ impl ToolTurn {
                     &mut self.unavailable,
                     &mut self.cache_warning,
                 );
-                json!({"source":"device_mcp", "data":data})
+                let source = if alias == music::SEARCH {
+                    "server_music"
+                } else {
+                    "device_mcp"
+                };
+                json!({"source":source, "data":data})
             }
             Err(e) => {
                 self.unavailable.insert(READING_FAILED);
@@ -128,8 +137,14 @@ enum State {
     },
 }
 
+fn has_music_search(tools: &[ToolSpec]) -> bool {
+    tools.iter().any(music::supports_selection)
+        && !tools.iter().any(|tool| tool.alias == music::SEARCH)
+}
+
 pub struct DeviceMcp {
     session_id: String,
+    music: MusicCfg,
     ws_tx: mpsc::Sender<Message>,
     incoming: Mutex<Option<mpsc::Sender<ServerJsonRpcMessage>>>,
     state: watch::Sender<State>,
@@ -141,10 +156,12 @@ impl DeviceMcp {
         session_id: String,
         ws_tx: mpsc::Sender<Message>,
         closed: CancellationToken,
+        music: MusicCfg,
     ) -> Arc<Self> {
         let (state, _) = watch::channel(State::Unavailable);
         Arc::new(Self {
             session_id,
+            music,
             ws_tx,
             incoming: Mutex::new(None),
             state,
@@ -289,7 +306,7 @@ impl DeviceMcp {
         let State::Ready { tools, .. } = self.ready(cancel).await else {
             return Vec::new();
         };
-        tools
+        let mut definitions: Vec<_> = tools
             .iter()
             .map(|t| {
                 let mut f =
@@ -300,7 +317,11 @@ impl DeviceMcp {
                 }
                 json!({"type":"function", "function": f})
             })
-            .collect()
+            .collect();
+        if has_music_search(&tools) {
+            definitions.push(music::search_schema());
+        }
+        definitions
     }
 
     pub async fn direct_answer(&self, text: &str, cancel: &CancellationToken) -> Option<String> {
@@ -327,21 +348,28 @@ impl DeviceMcp {
         arguments: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        let args: Value =
+        let input: Value =
             serde_json::from_str(arguments).context("tool arguments must be JSON object")?;
-        let args = args
+        let args = input
             .as_object()
             .context("tool arguments must be a JSON object")?;
         let State::Ready { peer, tools } = self.ready(cancel).await else {
             bail!("device MCP unavailable");
         };
+        if alias == music::SEARCH && has_music_search(&tools) {
+            return music::search(&self.music, input, cancel, &self.closed).await;
+        }
         let tool = tools
             .iter()
             .find(|t| t.alias == alias)
             .context("tool is not allowed")?;
         validate_call_args(&tool.name, tool.reading, args)?;
         let mut params = CallToolRequestParams::new(tool.name.clone());
-        params.arguments = Some(args.clone());
+        params.arguments = Some(if music::supports_selection(tool) {
+            music::play_args(&self.music, args, cancel, &self.closed).await?
+        } else {
+            args.clone()
+        });
         // rmcp's call_tool guard sends notifications/cancelled when this future is dropped.
         let result = tokio::select! {
             biased;
@@ -364,5 +392,140 @@ impl DeviceMcp {
         let data: Value = serde_json::from_str(text).context("tool content is not JSON")?;
         validate_reading(&tool.name, &data)?;
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod music_tests {
+    use super::*;
+
+    async fn device(
+        cfg: MusicCfg,
+        accepts_id: bool,
+    ) -> (Arc<DeviceMcp>, mpsc::Receiver<Value>, CancellationToken) {
+        let closed = CancellationToken::new();
+        let (ws_tx, mut ws_rx) = mpsc::channel(16);
+        let (calls, calls_rx) = mpsc::channel(8);
+        let mcp = DeviceMcp::new("test".into(), ws_tx, closed.clone(), cfg);
+        let peer = mcp.clone();
+        let peer_closed = closed.clone();
+        tokio::spawn(async move {
+            while let Some(Message::Text(text)) = tokio::select! {
+                _ = peer_closed.cancelled() => None,
+                message = ws_rx.recv() => message,
+            } {
+                let request: Value = serde_json::from_str(text.as_ref()).unwrap();
+                let request = &request["payload"];
+                let result = match request["method"].as_str().unwrap() {
+                    "initialize" => {
+                        json!({"protocolVersion":"2024-11-05", "capabilities":{"tools":{}},
+                       "serverInfo":{"name":"test-device", "version":"1"}})
+                    }
+                    "tools/list" => {
+                        let mut schema = empty_schema();
+                        if accepts_id {
+                            schema["properties"]["id"] = json!({"type":"string", "default":""});
+                        }
+                        json!({"tools":[{"name":"self.audio_speaker.play_music", "inputSchema":schema}]})
+                    }
+                    "tools/call" => {
+                        calls.send(request["params"].clone()).await.unwrap();
+                        json!({"content":[{"type":"text", "text":"{\"queued\":true}"}]})
+                    }
+                    "notifications/initialized" => continue,
+                    method => panic!("unexpected MCP method {method}"),
+                };
+                peer.receive(&json!({"session_id":"test", "payload":{
+                    "jsonrpc":"2.0", "id":request["id"], "result":result
+                }}));
+            }
+        });
+        mcp.start();
+        (mcp, calls_rx, closed)
+    }
+
+    #[tokio::test]
+    async fn music_search_is_local_and_forwards_selected_ids_to_capable_devices() {
+        let dir = std::env::temp_dir().join(format!("music-tool-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("中秋月 + 1.wav"), []).unwrap();
+        let cfg = MusicCfg {
+            dir: dir.clone(),
+            stations: [("新闻广播".into(), "https://example.com/live.mp3".into())].into(),
+        };
+        let (mcp, mut calls, closed) = device(cfg.clone(), true).await;
+        let cancel = CancellationToken::new();
+        let definitions = mcp.llm_tools(&cancel).await;
+        assert!(definitions
+            .iter()
+            .any(|t| t["function"]["name"] == music::SEARCH));
+        assert!(definitions
+            .iter()
+            .any(|t| t["function"]["name"] == MUSIC_PLAY_ALIAS));
+        for lookup in [r#"{"query":"中秋月"}"#, r#"{"random":true}"#] {
+            let found = mcp.call(music::SEARCH, lookup, &cancel).await.unwrap();
+            assert_eq!(found["songs"][0]["id"], "中秋月 + 1.wav");
+            assert!(calls.try_recv().is_err());
+            let args = json!({"id": found["songs"][0]["id"]});
+            assert_eq!(
+                mcp.call(MUSIC_PLAY_ALIAS, &args.to_string(), &cancel)
+                    .await
+                    .unwrap(),
+                json!({"queued":true})
+            );
+            let call = calls.try_recv().unwrap();
+            assert_eq!(call["name"], "self.audio_speaker.play_music");
+            assert_eq!(call["arguments"], args);
+        }
+        assert!(mcp
+            .call(music::SEARCH, r#"{"query":"x","random":true}"#, &cancel)
+            .await
+            .is_err());
+        assert!(mcp
+            .call(MUSIC_PLAY_ALIAS, r#"{"id":"missing.mp3"}"#, &cancel)
+            .await
+            .is_err());
+        assert!(mcp
+            .call(MUSIC_PLAY_ALIAS, r#"{"id":123}"#, &cancel)
+            .await
+            .is_err());
+        assert!(calls.try_recv().is_err());
+        for lookup in [
+            r#"{"source":"radio","query":"新闻"}"#,
+            r#"{"source":"radio","random":true}"#,
+        ] {
+            let found = mcp.call(music::SEARCH, lookup, &cancel).await.unwrap();
+            assert_eq!(
+                found["songs"],
+                json!([{"id":"radio://新闻广播", "name":"新闻广播"}])
+            );
+            assert!(calls.try_recv().is_err());
+            let args = json!({"id": found["songs"][0]["id"]});
+            assert_eq!(
+                mcp.call(MUSIC_PLAY_ALIAS, &args.to_string(), &cancel)
+                    .await
+                    .unwrap(),
+                json!({"queued":true})
+            );
+            assert_eq!(calls.try_recv().unwrap()["arguments"], args);
+        }
+        assert!(mcp
+            .call(MUSIC_PLAY_ALIAS, r#"{"id":"radio://未配置"}"#, &cancel)
+            .await
+            .is_err());
+        assert!(calls.try_recv().is_err());
+        mcp.call(MUSIC_PLAY_ALIAS, "{}", &cancel).await.unwrap();
+        assert_eq!(calls.try_recv().unwrap()["arguments"], json!({"id":""}));
+        closed.cancel();
+
+        let (old, mut calls, closed) = device(cfg, false).await;
+        let definitions = old.llm_tools(&cancel).await;
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0]["function"]["name"], MUSIC_PLAY_ALIAS);
+        assert!(old.call(music::SEARCH, "{}", &cancel).await.is_err());
+        old.call(MUSIC_PLAY_ALIAS, "{}", &cancel).await.unwrap();
+        assert_eq!(calls.try_recv().unwrap()["arguments"], json!({}));
+        closed.cancel();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

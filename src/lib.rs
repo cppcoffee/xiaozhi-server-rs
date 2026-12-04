@@ -5,6 +5,7 @@ pub mod error;
 mod llm;
 pub mod logging;
 mod mcp;
+mod music;
 mod ota;
 mod protocol;
 mod session;
@@ -30,6 +31,7 @@ pub fn build_router(state: Arc<ConfigStore>) -> Router {
         .route("/xiaozhi/ota/check", post(ota::handler))
         .route("/xiaozhi/v1/", get(session::ws_handler))
         .merge(webcfg::routes())
+        .merge(music::routes())
         .route("/", get(|| async { "xiaozhi rust server ok" }))
         .with_state(state)
 }

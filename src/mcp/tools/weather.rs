@@ -12,7 +12,7 @@ pub const ALIAS: &str = "get_weather_forecast";
 pub const SPEC: ReadTool = ReadTool {
     name: NAME,
     alias: ALIAS,
-    description: "读取天气缓存（5天与21小时，不发新请求）。fetched_at_local/fetched_at 为抓取时间（fetched_at_known=false 时未知但仍可用）；date/hour 为当地预报时点，逐时按抓取顺序不滚动；用 age/stale/retrying 说明时效；WMO 天气码；precip_probability 为预报降水概率（0..100%），非实测降水。",
+    description: "读取天气缓存（5天与21小时，不发新请求）。fetched_at_local/fetched_at 为抓取时间（fetched_at_known=false 时未知但仍可用）；date/hour 为当地预报时点，逐时按抓取顺序不滚动；用 age/stale/retrying 说明时效；refresh_interval_seconds 是设备当前配置的自动刷新间隔；WMO 天气码；precip_probability 为预报降水概率（0..100%），非实测降水。",
 };
 
 fn forecast_fetch_local_time(data: &Value) -> Option<String> {

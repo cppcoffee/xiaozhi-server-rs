@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -23,6 +24,8 @@ pub struct Config {
     speech: Option<SpeechCfg>,
     pub asr: AsrCfg,
     pub tts: TtsCfg,
+    #[serde(default)]
+    pub music: MusicCfg,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -198,9 +201,50 @@ pub struct TtsCfg {
     pub resource_id: String,
 }
 
+/// Directory for the recursively scanned, local music library.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MusicCfg {
+    pub dir: std::path::PathBuf,
+    pub stations: BTreeMap<String, String>,
+}
+
+impl Default for MusicCfg {
+    fn default() -> Self {
+        Self {
+            dir: "./music".into(),
+            stations: BTreeMap::new(),
+        }
+    }
+}
+
+impl MusicCfg {
+    fn validate_stations(&self) -> Result<(), ConfigError> {
+        for (name, url) in &self.stations {
+            let valid_name = !name.is_empty()
+                && name.len() <= 128
+                && name.trim() == name
+                && !name.chars().any(char::is_control);
+            let valid_url = (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+                && reqwest::Url::parse(url).is_ok_and(|url| {
+                    url.host_str().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none()
+                });
+            if !valid_name || !valid_url {
+                return Err(ConfigError::InvalidRadioStation(name.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let mut cfg: Self = toml::from_str(text)?;
+        cfg.music.validate_stations()?;
         if let Some(speech) = cfg.speech.take() {
             let key: Arc<str> = Arc::from(speech.api_key.trim());
             cfg.asr.speech_api_key = Some(key.clone());
@@ -306,6 +350,24 @@ voice = "test-voice"
 "#;
 
     #[test]
+    fn radio_stations_are_optional_and_require_http_stream_urls() {
+        assert!(Config::parse(MINIMAL).unwrap().music.stations.is_empty());
+        let cfg = Config::parse(&format!(
+            "{MINIMAL}\n[music.stations]\n\"新闻广播\" = \"https://example.com/live.m3u8\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.music.stations["新闻广播"],
+            "https://example.com/live.m3u8"
+        );
+        let invalid = format!("{MINIMAL}\n[music.stations]\nNews = \"file:///tmp/audio.mp3\"\n");
+        assert!(matches!(
+            Config::parse(&invalid),
+            Err(ConfigError::InvalidRadioStation(_))
+        ));
+    }
+
+    #[test]
     fn example_toml_parses() {
         let cfg = Config::parse(include_str!("../config.example.toml")).unwrap();
         assert_eq!(cfg.server.ws_port, 26003);
@@ -337,6 +399,7 @@ voice = "test-voice"
         assert_eq!(cfg.asr.resource_id, d_asr_resource());
         assert_eq!(cfg.tts.api_url, d_tts_url());
         assert_eq!(cfg.tts.cluster, "volcano_tts");
+        assert_eq!(cfg.music.dir, std::path::Path::new("./music"));
     }
 
     #[test]
